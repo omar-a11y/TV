@@ -1,0 +1,147 @@
+package com.orbit.player
+
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import org.json.JSONArray
+import org.json.JSONException
+import org.json.JSONObject
+import java.io.IOException
+import java.net.ConnectException
+import java.net.SocketTimeoutException
+import java.net.URLEncoder
+import java.net.UnknownHostException
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.TreeMap
+import java.util.concurrent.TimeUnit
+
+const val UA = "Orbit/0.1 (Android)"
+
+data class Account(val server: String, val user: String, val pass: String)
+
+enum class Kind { LIVE, MOVIE, SERIES }
+
+data class Category(val id: String, val name: String, val kind: Kind)
+
+data class Item(val id: String, val name: String, val image: String, val ext: String, val kind: Kind)
+
+data class Episode(val id: String, val title: String, val ext: String, val num: String)
+
+data class AccountInfo(
+    val status: String,
+    val expires: String?,
+    val maxConnections: String,
+)
+
+/** Reads a field as text; treats missing / null values as [def]. */
+private fun JSONObject.s(key: String, def: String = ""): String {
+    val v = opt(key)
+    if (v == null || v == JSONObject.NULL) return def
+    return v.toString().ifBlank { def }
+}
+
+/** Talks to an Xtream Codes server (the login type Hydra uses). */
+class XtreamApi(private val acc: Account) {
+    private val base = acc.server.trimEnd('/')
+    private var liveExt = "m3u8"
+
+    companion object {
+        private val client = OkHttpClient.Builder()
+            .connectTimeout(15, TimeUnit.SECONDS)
+            .readTimeout(90, TimeUnit.SECONDS)
+            .followRedirects(true)
+            .build()
+    }
+
+    private fun apiUrl(action: String?, extra: String = ""): String {
+        val u = URLEncoder.encode(acc.user, "UTF-8")
+        val p = URLEncoder.encode(acc.pass, "UTF-8")
+        val a = if (action == null) "" else "&action=$action"
+        return "$base/player_api.php?username=$u&password=$p$a$extra"
+    }
+
+    private fun fetch(url: String): String {
+        val req = Request.Builder().url(url).header("User-Agent", UA).build()
+        client.newCall(req).execute().use { r ->
+            if (!r.isSuccessful) throw IOException("The server answered with error ${r.code}.")
+            return r.body?.string() ?: ""
+        }
+    }
+
+    private suspend fun list(action: String, extra: String = ""): List<JSONObject> =
+        withContext(Dispatchers.IO) {
+            val t = fetch(apiUrl(action, extra)).trim()
+            if (!t.startsWith("[")) return@withContext emptyList<JSONObject>()
+            val a = JSONArray(t)
+            (0 until a.length()).mapNotNull { a.optJSONObject(it) }
+        }
+
+    suspend fun login(): AccountInfo = withContext(Dispatchers.IO) {
+        val o = JSONObject(fetch(apiUrl(null)))
+        val ui = o.optJSONObject("user_info")
+            ?: throw IOException("This doesn't look like an Xtream Codes server. Check the server URL.")
+        if (ui.s("auth", "0") != "1") throw IOException("Wrong username or password.")
+        val fmts = ui.optJSONArray("allowed_output_formats")
+        val formats = (0 until (fmts?.length() ?: 0)).map { fmts!!.optString(it) }
+        liveExt = if (formats.isEmpty() || "m3u8" in formats) "m3u8" else "ts"
+        val exp = ui.s("exp_date").toLongOrNull()?.let {
+            SimpleDateFormat("d MMM yyyy", Locale.US).format(Date(it * 1000))
+        }
+        AccountInfo(ui.s("status", "Active"), exp, ui.s("max_connections", "?"))
+    }
+
+    suspend fun categories(kind: Kind): List<Category> {
+        val action = when (kind) {
+            Kind.LIVE -> "get_live_categories"
+            Kind.MOVIE -> "get_vod_categories"
+            Kind.SERIES -> "get_series_categories"
+        }
+        return list(action).map { Category(it.s("category_id"), it.s("category_name", "Other"), kind) }
+    }
+
+    suspend fun items(kind: Kind, categoryId: String): List<Item> {
+        val action = when (kind) {
+            Kind.LIVE -> "get_live_streams"
+            Kind.MOVIE -> "get_vod_streams"
+            Kind.SERIES -> "get_series"
+        }
+        val extra = "&category_id=" + URLEncoder.encode(categoryId, "UTF-8")
+        return list(action, extra).map { o ->
+            if (kind == Kind.SERIES) {
+                Item(o.s("series_id"), o.s("name", "Untitled"), o.s("cover"), "", kind)
+            } else {
+                Item(o.s("stream_id"), o.s("name", "Untitled"), o.s("stream_icon"), o.s("container_extension", "mp4"), kind)
+            }
+        }
+    }
+
+    suspend fun seriesEpisodes(seriesId: String): Map<String, List<Episode>> =
+        withContext(Dispatchers.IO) {
+            val o = JSONObject(fetch(apiUrl("get_series_info", "&series_id=" + URLEncoder.encode(seriesId, "UTF-8"))))
+            val eps = o.optJSONObject("episodes") ?: return@withContext emptyMap<String, List<Episode>>()
+            val out = TreeMap<String, List<Episode>>(compareBy<String> { it.toIntOrNull() ?: Int.MAX_VALUE }.thenBy { it })
+            for (k in eps.keys()) {
+                val a = eps.optJSONArray(k) ?: continue
+                out[k] = (0 until a.length()).mapNotNull { a.optJSONObject(it) }.map { e ->
+                    Episode(e.s("id"), e.s("title"), e.s("container_extension", "mp4"), e.s("episode_num"))
+                }
+            }
+            out
+        }
+
+    fun liveUrl(i: Item) = "$base/live/${acc.user}/${acc.pass}/${i.id}.$liveExt"
+    fun movieUrl(i: Item) = "$base/movie/${acc.user}/${acc.pass}/${i.id}.${i.ext}"
+    fun episodeUrl(e: Episode) = "$base/series/${acc.user}/${acc.pass}/${e.id}.${e.ext}"
+}
+
+fun friendlyError(e: Throwable): String = when (e) {
+    is UnknownHostException -> "Can't find that server. Check the server URL."
+    is SocketTimeoutException -> "The server took too long to answer. Try again."
+    is ConnectException -> "Can't connect to the server. Check the URL and port."
+    is JSONException -> "The server sent something unexpected. Check the server URL."
+    is IOException -> e.message ?: "Network problem. Check your internet."
+    else -> e.message ?: "Something went wrong."
+}
