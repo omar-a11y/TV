@@ -60,7 +60,7 @@ fun OrbitApp(store: Store) {
             try {
                 val api = XtreamApi(acc)
                 val info = api.login()
-                store.save(acc)
+                store.save(acc.copy(server = api.serverUsed))
                 session = Session(api, info)
             } catch (e: CancellationException) {
                 throw e

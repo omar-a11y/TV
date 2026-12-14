@@ -65,8 +65,14 @@ private fun JSONObject.s(key: String, def: String = ""): String {
 
 /** Talks to an Xtream Codes server (the login type Hydra uses). */
 class XtreamApi(private val acc: Account) {
-    private val base = acc.server.trimEnd('/')
+    private var base = acc.server.trimEnd('/')
     private var liveExt = "m3u8"
+    private val log = mutableListOf<String>()
+
+    /** The server address that actually worked (http or https). */
+    val serverUsed: String get() = base
+
+    private fun shortUa(ua: String) = ua.substringBefore('/').substringBefore(' ')
 
     companion object {
         private val client = OkHttpClient.Builder()
@@ -83,17 +89,24 @@ class XtreamApi(private val acc: Account) {
         return "$base/player_api.php?username=$u&password=$p$a$extra"
     }
 
-    private fun fetch(url: String): String {
+    private fun fetch(url: String, tag: String = "api", peek: Boolean = false): String {
         val order = listOf(activeUa) + USER_AGENTS.filter { it != activeUa }
         var lastCode = 0
         for (ua in order) {
             val req = Request.Builder().url(url).header("User-Agent", ua).build()
-            client.newCall(req).execute().use { r ->
-                if (r.isSuccessful) {
-                    activeUa = ua
-                    return r.body?.string() ?: ""
+            try {
+                client.newCall(req).execute().use { r ->
+                    if (r.isSuccessful) {
+                        activeUa = ua
+                        log.add("$tag · ${base.substringBefore("://")} · ${shortUa(ua)} → ${r.code} OK")
+                        return if (peek) r.peekBody(200).string() else (r.body?.string() ?: "")
+                    }
+                    lastCode = r.code
+                    log.add("$tag · ${base.substringBefore("://")} · ${shortUa(ua)} → ${r.code}")
                 }
-                lastCode = r.code
+            } catch (e: IOException) {
+                log.add("$tag · ${base.substringBefore("://")} → ${e.javaClass.simpleName}")
+                throw e
             }
             // A server-side crash won't change with another name; stop early.
             if (lastCode >= 500) break
@@ -110,6 +123,42 @@ class XtreamApi(private val acc: Account) {
         }
 
     suspend fun login(): AccountInfo = withContext(Dispatchers.IO) {
+        log.clear()
+        val first = base
+        val other = if (first.startsWith("https://")) first.replaceFirst("https://", "http://")
+        else first.replaceFirst("http://", "https://")
+        var lastErr: Exception = IOException("Login failed.")
+        for (b in listOf(first, other)) {
+            base = b
+            try {
+                return@withContext loginOnce()
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                if (b == first) lastErr = e
+                if (e is JSONException) log.add("api · ${b.substringBefore("://")} → reply is not Xtream data")
+            }
+        }
+        // Nothing worked: check whether the M3U address answers, to help find the cause.
+        val u = URLEncoder.encode(acc.user, "UTF-8")
+        val p = URLEncoder.encode(acc.pass, "UTF-8")
+        for (b in listOf(first, other)) {
+            base = b
+            try {
+                val head = fetch("$base/get.php?username=$u&password=$p&type=m3u_plus&output=ts", "m3u", peek = true)
+                log.add("m3u starts with: " + head.take(12).replace("\n", " "))
+                break
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                // already logged
+            }
+        }
+        base = first
+        throw IOException(friendlyError(lastErr) + "\n\nDetails:\n" + log.joinToString("\n"))
+    }
+
+    private fun loginOnce(): AccountInfo {
         val o = JSONObject(fetch(apiUrl(null)))
         val ui = o.optJSONObject("user_info")
             ?: throw IOException("This doesn't look like an Xtream Codes server. Check the server URL.")
@@ -120,7 +169,7 @@ class XtreamApi(private val acc: Account) {
         val exp = ui.s("exp_date").toLongOrNull()?.let {
             SimpleDateFormat("d MMM yyyy", Locale.US).format(Date(it * 1000))
         }
-        AccountInfo(ui.s("status", "Active"), exp, ui.s("max_connections", "?"))
+        return AccountInfo(ui.s("status", "Active"), exp, ui.s("max_connections", "?"))
     }
 
     suspend fun categories(kind: Kind): List<Category> {
@@ -168,6 +217,7 @@ class XtreamApi(private val acc: Account) {
 }
 
 fun friendlyError(e: Throwable): String = when (e) {
+    is javax.net.ssl.SSLException -> "This server port doesn't use https. Use http:// instead."
     is UnknownHostException -> "Can't find that server. Check the server URL."
     is SocketTimeoutException -> "The server took too long to answer. Try again."
     is ConnectException -> "Can't connect to the server. Check the URL and port."
