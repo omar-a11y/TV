@@ -51,6 +51,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
 import kotlin.coroutines.cancellation.CancellationException
+import kotlinx.coroutines.delay
 
 private fun label(k: Kind) = when (k) {
     Kind.LIVE -> "Live TV"
@@ -74,10 +75,22 @@ fun HomeScreen(
     var error by remember { mutableStateOf<String?>(null) }
     var query by remember { mutableStateOf("") }
     var reload by remember { mutableIntStateOf(0) }
+    var step by remember { mutableStateOf("") }
+    var secs by remember { mutableIntStateOf(0) }
+
+    // Count seconds while something is loading, so a slow server is visible.
+    LaunchedEffect(loading, step) {
+        secs = 0
+        while (loading) {
+            delay(1000)
+            secs++
+        }
+    }
 
     // Load the categories whenever the tab changes.
     LaunchedEffect(kind, reload) {
         loading = true; error = null; cats = emptyList(); cat = null; entries = emptyList(); query = ""
+        step = "Loading ${label(kind)} categories"
         try {
             val c = api.categories(kind)
             cats = c
@@ -98,6 +111,7 @@ fun HomeScreen(
     LaunchedEffect(cat) {
         val c = cat ?: return@LaunchedEffect
         loading = true; error = null
+        step = "Loading \"${c.name}\""
         try {
             entries = api.items(c.kind, c.id)
         } catch (e: CancellationException) {
@@ -162,7 +176,23 @@ fun HomeScreen(
         Box(Modifier.fillMaxSize()) {
             val err = error
             when {
-                loading -> CircularProgressIndicator(Modifier.align(Alignment.Center), color = C.Accent)
+                loading -> Column(
+                    Modifier.align(Alignment.Center).padding(24.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                ) {
+                    CircularProgressIndicator(color = C.Accent)
+                    Spacer(Modifier.height(16.dp))
+                    Text("$step… ${secs}s", color = C.Muted, fontSize = 15.sp, textAlign = TextAlign.Center)
+                    if (secs >= 20) {
+                        Spacer(Modifier.height(8.dp))
+                        Text(
+                            "The server is slow to answer.",
+                            color = C.Muted, fontSize = 13.sp, textAlign = TextAlign.Center,
+                        )
+                        Spacer(Modifier.height(12.dp))
+                        Button(onClick = { reload++ }) { Text("Try again") }
+                    }
+                }
                 err != null -> Column(
                     Modifier.align(Alignment.Center).padding(24.dp),
                     horizontalAlignment = Alignment.CenterHorizontally,
