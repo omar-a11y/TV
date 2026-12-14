@@ -20,6 +20,26 @@ import java.util.concurrent.TimeUnit
 
 const val UA = "Orbit/0.1 (Android)"
 
+/** Some servers block apps they don't know, so we try common player names too. */
+val USER_AGENTS = listOf(
+    "okhttp/4.12.0",
+    "VLC/3.0.20 LibVLC/3.0.20",
+    "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Mobile Safari/537.36",
+    UA,
+)
+
+/** The name that worked last; the player uses it too. */
+@Volatile var activeUa: String = USER_AGENTS[0]
+
+fun httpErrorText(code: Int): String = when (code) {
+    401 -> "Server error 401: the server says the login is wrong, or the account is expired or blocked."
+    403 -> "Server error 403: the server blocked this app or this internet connection."
+    404 -> "Server error 404: nothing found at this address. Check the server URL and port."
+    429 -> "Server error 429: too many tries. Wait a minute and try again."
+    in 500..599 -> "Server error $code: the server itself has a problem. Try again later."
+    else -> "Server error $code."
+}
+
 data class Account(val server: String, val user: String, val pass: String)
 
 enum class Kind { LIVE, MOVIE, SERIES }
@@ -64,11 +84,21 @@ class XtreamApi(private val acc: Account) {
     }
 
     private fun fetch(url: String): String {
-        val req = Request.Builder().url(url).header("User-Agent", UA).build()
-        client.newCall(req).execute().use { r ->
-            if (!r.isSuccessful) throw IOException("The server answered with error ${r.code}.")
-            return r.body?.string() ?: ""
+        val order = listOf(activeUa) + USER_AGENTS.filter { it != activeUa }
+        var lastCode = 0
+        for (ua in order) {
+            val req = Request.Builder().url(url).header("User-Agent", ua).build()
+            client.newCall(req).execute().use { r ->
+                if (r.isSuccessful) {
+                    activeUa = ua
+                    return r.body?.string() ?: ""
+                }
+                lastCode = r.code
+            }
+            // A server-side crash won't change with another name; stop early.
+            if (lastCode >= 500) break
         }
+        throw IOException(httpErrorText(lastCode))
     }
 
     private suspend fun list(action: String, extra: String = ""): List<JSONObject> =

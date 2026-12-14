@@ -80,7 +80,7 @@ fun PlayerScreen(req: PlayRequest, onBack: () -> Unit) {
 
     val player = remember {
         val http = DefaultHttpDataSource.Factory()
-            .setUserAgent(UA)
+            .setUserAgent(activeUa)
             .setAllowCrossProtocolRedirects(true)
             .setConnectTimeoutMs(15_000)
             .setReadTimeoutMs(30_000)
